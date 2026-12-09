@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { snapshotBeforeWrite, textWithBackup } from "./backup.js";
+import { snapshotBeforeWrite, textWithBackup, pinOffice, sameId } from "./backup.js";
 
 /**
  * 自動仕訳ルールAPI（2026-10-20 リリース。GET/POST/PUT/DELETE /api/v3/journal_rules）。
@@ -12,7 +12,7 @@ import { snapshotBeforeWrite, textWithBackup } from "./backup.js";
 type Call = (
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
-  opts: { query?: Record<string, unknown>; body?: unknown; officeCode?: string }
+  opts: { query?: Record<string, unknown>; body?: unknown; officeCode?: string; label?: string }
 ) => Promise<string>;
 
 const SIDE_KEYS = [
@@ -68,18 +68,29 @@ export function toWritableRule(r: Record<string, any>, withId: boolean) {
   return out;
 }
 
-/** 指定 ID の自動仕訳ルールを、全ページを読んで集める（変更・削除前の控え用）。 */
-async function readRulesByIds(call: Call, ids: string[], officeCode: string | undefined) {
-  const want = new Set(ids);
-  const found: unknown[] = [];
-  for (let page = 1; ; page++) {
-    const r = JSON.parse(await call("GET", "/journal_rules", { query: { page, per_page: 200 }, officeCode }));
-    for (const rule of r.journal_rules ?? []) if (want.has(rule.id)) found.push(rule);
-    const pages = r.metadata?.total_pages ?? 1;
-    if (page >= pages || !(r.journal_rules ?? []).length) break;
+/**
+ * 指定 ID の自動仕訳ルールを、全ページを読んで集める（変更・削除前の控え用）。
+ * 読む間に並びがずれて読み飛ばすことがあるので、欠けたら1回だけ読み直し、それでも欠けたら例外（書き込みを止める）。
+ */
+async function readRulesByIds(call: Call, ids: string[], officeCode: string | undefined, label: string) {
+  const want = new Set(ids.map(sameId));
+  const found = new Map<string, unknown>();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (let page = 1; page <= 100; page++) {
+      const r = JSON.parse(await call("GET", "/journal_rules", { query: { page, per_page: 200 }, officeCode, label }));
+      for (const rule of r.journal_rules ?? []) {
+        if (want.has(sameId(String(rule.id)))) found.set(sameId(String(rule.id)), rule);
+      }
+      const pages = r.metadata?.total_pages;
+      if (!(r.journal_rules ?? []).length || (pages !== undefined && page >= pages)) break;
+    }
+    if (found.size === want.size) break;
   }
-  const missing = ids.filter((id) => !found.some((rule: any) => rule.id === id));
-  return { journal_rules: found, missing_ids: missing };
+  const missing = ids.filter((id) => !found.has(sameId(id)));
+  if (missing.length) {
+    throw new Error(`控えに入らない自動仕訳ルールがあります（${missing.join(", ")}）`);
+  }
+  return { journal_rules: ids.map((id) => found.get(sameId(id))) };
 }
 
 export function registerJournalRuleTools(
@@ -155,8 +166,9 @@ export function registerJournalRuleTools(
           return toWritableRule(r, true);
         });
         const ids = rules.map((r) => String(r.id));
-        const file = await snapshotBeforeWrite("putJournalRules", { ids }, () => readRulesByIds(call, ids, office(args)));
-        return textWithBackup(await call("PUT", "/journal_rules", { body: { journal_rules: rules }, officeCode: office(args) }), file);
+        const label = pinOffice();
+        const file = await snapshotBeforeWrite("putJournalRules", { ids }, () => readRulesByIds(call, ids, office(args), label), label);
+        return textWithBackup(await call("PUT", "/journal_rules", { body: { journal_rules: rules }, officeCode: office(args), label }), file);
       } catch (e) {
         return errText(e);
       }
@@ -170,8 +182,9 @@ export function registerJournalRuleTools(
     async (args) => {
       try {
         const ids = (args.ids as string[]).map(String);
-        const file = await snapshotBeforeWrite("deleteJournalRules", { ids }, () => readRulesByIds(call, ids, office(args)));
-        return textWithBackup(await call("DELETE", "/journal_rules", { body: { ids: args.ids }, officeCode: office(args) }), file);
+        const label = pinOffice();
+        const file = await snapshotBeforeWrite("deleteJournalRules", { ids }, () => readRulesByIds(call, ids, office(args), label), label);
+        return textWithBackup(await call("DELETE", "/journal_rules", { body: { ids: args.ids }, officeCode: office(args), label }), file);
       } catch (e) {
         return errText(e);
       }

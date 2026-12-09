@@ -46,9 +46,18 @@ test("連携明細ツールのMCPとOAuth HTTP契約", async (t) => {
     assert.equal(url.origin, "https://api-accounting.moneyforward.com");
     assert.equal(url.searchParams.has("office_code"), false);
     switch (`${init.method} ${url.pathname}`) {
-      case "GET /api/v3/transactions":
-        return Response.json({ transactions: [...journalizingStatuses]
-          .map(([id, journalizing_status]) => ({ id, journalizing_status })) });
+      case "GET /api/v3/transactions": {
+        const asked = url.searchParams.getAll("ids");
+        if (!asked.length) {
+          return Response.json({ transactions: [...journalizingStatuses]
+            .map(([id, journalizing_status]) => ({ id, journalizing_status })) });
+        }
+        // ids を指定されたら、その明細だけ返す（ID は API が返す形＝エンコード済みのまま）
+        return Response.json({ transactions: asked.map((plain) => {
+          const known = [...journalizingStatuses].find(([id]) => decodeURIComponent(id) === plain);
+          return known ? { id: known[0], journalizing_status: known[1] } : { id: plain, journalizing_status: "none" };
+        }) });
+      }
       case "GET /api/v3/connected_accounts":
         return Response.json(accounts);
       case "PUT /api/v3/transactions/statuses": {
@@ -105,7 +114,7 @@ test("連携明細ツールのMCPとOAuth HTTP契約", async (t) => {
     const backupFile = updated.content[1].text.replace(/^変更前の控え: /, "");
     const backup = JSON.parse(readFileSync(backupFile, "utf8"));
     assert.equal(backup.operation, "putTransactionStatuses");
-    assert.deepEqual(backup.before, [{ transactions: before }]);
+    assert.deepEqual(backup.before, before);
     assert.equal(statSync(backupFile).mode & 0o777, 0o600);
     assert.ok(backupFile.startsWith(join(homeDir, ".mf-full-mcp", "backups")));
     const request = requests.at(-1);
@@ -143,6 +152,11 @@ test("連携明細ツールのMCPとOAuth HTTP契約", async (t) => {
 
   updateError = undefined;
   const maxIds = Array.from({ length: 1000 }, (_, i) => `id-${i}`);
-  assert.deepEqual(payload(await call("putTransactionStatuses", { to: "none", transaction_ids: maxIds })),
-    { transaction_ids: maxIds });
+  count = requests.length;
+  const maxResult = await call("putTransactionStatuses", { to: "none", transaction_ids: maxIds });
+  assert.deepEqual(payload(maxResult), { transaction_ids: maxIds });
+  // 1000件は50件ずつ20回読んでから書く。控えに1000件そろう
+  assert.deepEqual(requests.slice(count).map(({ method }) => method), [...Array(20).fill("GET"), "PUT"]);
+  const maxBackup = JSON.parse(readFileSync(maxResult.content[1].text.replace(/^変更前の控え: /, ""), "utf8"));
+  assert.equal(maxBackup.before.length, 1000);
 });

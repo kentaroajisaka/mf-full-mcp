@@ -6,7 +6,7 @@ import { api, encodePathId } from "./rest.js";
 import { authStatus, startAuth, scopes, completeAuthFromCallback } from "./auth.js";
 import { listTokens, removeToken, setActive } from "./tokens.js";
 import { registerJournalRuleTools } from "./journal-rules.js";
-import { snapshotBeforeWrite, parseOrText, textWithBackup, readTransactionsByIds } from "./backup.js";
+import { snapshotBeforeWrite, parseOrText, textWithBackup, readTransactionsByIds, pinOffice } from "./backup.js";
 
 function text(payload: unknown) {
   return {
@@ -47,7 +47,8 @@ export function createServer(): McpServer {
 - 仕訳登録・更新・削除・証憑添付/解除・明細仕訳化・明細の対象外設定/解除は帳簿を書き換える。実行前にユーザーの承認を得ること
 - putJournals は全置換 API。部分更新はできない
 - 仕訳の更新・削除、証憑の解除、明細の状態変更・仕訳化、自動仕訳ルールの更新・削除の直前に、対象の今の状態を自動で GET して
-  ~/.mf-full-mcp/backups/（MF_FULL_BACKUP_DIR で変更可）に控える。控えが取れなければ書き込みはしない。控えの場所は応答の2つめに出る
+  ~/.mf-full-mcp/backups/（MF_FULL_BACKUP_DIR で変更可）に控える。控えが取れなければ（対象が欠けても）書き込みはしない。控えの場所は応答の2つめに出る。
+  控えは記録で、自動で元に戻す仕組みではない（証憑ファイルの中身は入らない）。ルールの更新・削除は1回にまとめて送る（毎回ルールを全ページ読むため）
 - invoice_kind は書き込み3値(QUALIFIED/NOT_TARGET/UNQUALIFIED_80)が公式仕様。それ以外の値は検証実験用`,
     }
   );
@@ -297,9 +298,10 @@ export function createServer(): McpServer {
     { id: z.string(), ...journalParam },
     async ({ id, journal }) => {
       try {
+        const label = pinOffice();
         const path = `/journals/${encodePathId(id)}`;
-        const file = await snapshotBeforeWrite("putJournals", { id }, async () => parseOrText(await api("GET", path)));
-        return textWithBackup(await api("PUT", path, { body: { journal } }), file);
+        const file = await snapshotBeforeWrite("putJournals", { id }, async () => parseOrText(await api("GET", path, { label })), label);
+        return textWithBackup(await api("PUT", path, { body: { journal }, label }), file);
       } catch (e) {
         return errText(e);
       }
@@ -312,9 +314,10 @@ export function createServer(): McpServer {
     { id: z.string() },
     async ({ id }) => {
       try {
+        const label = pinOffice();
         const path = `/journals/${encodePathId(id)}`;
-        const file = await snapshotBeforeWrite("deleteJournals", { id }, async () => parseOrText(await api("GET", path)));
-        return textWithBackup(await api("DELETE", path), file);
+        const file = await snapshotBeforeWrite("deleteJournals", { id }, async () => parseOrText(await api("GET", path, { label })), label);
+        return textWithBackup(await api("DELETE", path, { label }), file);
       } catch (e) {
         return errText(e);
       }
@@ -323,7 +326,7 @@ export function createServer(): McpServer {
 
   // ---- 公式互換: 自動仕訳ルール（2026-10-20 リリース） ----
 
-  registerJournalRuleTools(server, (m, p, o) => api(m, p, { query: o.query, body: o.body }), {});
+  registerJournalRuleTools(server, (m, p, o) => api(m, p, { query: o.query, body: o.body, label: o.label }), {});
 
   // ---- 公式互換: 帳票 ----
 
@@ -425,9 +428,10 @@ export function createServer(): McpServer {
     },
     async ({ to, transaction_ids }) => {
       try {
+        const label = pinOffice();
         const file = await snapshotBeforeWrite("putTransactionStatuses", { to, transaction_ids }, () =>
-          readTransactionsByIds((path, query) => api("GET", path, { query }), transaction_ids));
-        return textWithBackup(await api("PUT", "/transactions/statuses", { query: { to }, body: { transaction_ids } }), file);
+          readTransactionsByIds((path, query) => api("GET", path, { query, label }), transaction_ids), label);
+        return textWithBackup(await api("PUT", "/transactions/statuses", { query: { to }, body: { transaction_ids }, label }), file);
       } catch (e) {
         return errText(e);
       }
@@ -478,9 +482,10 @@ export function createServer(): McpServer {
     },
     async (args) => {
       try {
+        const label = pinOffice();
         const file = await snapshotBeforeWrite("postTransactionJournalize", { transaction_id: args.transaction_id }, () =>
-          readTransactionsByIds((path, query) => api("GET", path, { query }), [args.transaction_id]));
-        return textWithBackup(await api("POST", "/transactions/journalize", { body: args }), file);
+          readTransactionsByIds((path, query) => api("GET", path, { query, label }), [args.transaction_id]), label);
+        return textWithBackup(await api("POST", "/transactions/journalize", { body: args, label }), file);
       } catch (e) {
         return errText(e);
       }
@@ -528,9 +533,10 @@ export function createServer(): McpServer {
     },
     async (args) => {
       try {
+        const label = pinOffice();
         const file = await snapshotBeforeWrite("deleteVouchers", { ...args }, async () =>
-          parseOrText(await api("GET", `/journals/${encodePathId(args.journal_id)}`)));
-        return textWithBackup(await api("DELETE", "/vouchers", { body: args }), file);
+          parseOrText(await api("GET", `/journals/${encodePathId(args.journal_id)}`, { label })), label);
+        return textWithBackup(await api("DELETE", "/vouchers", { body: args, label }), file);
       } catch (e) {
         return errText(e);
       }

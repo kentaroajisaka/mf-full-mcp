@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import { join } from "node:path";
@@ -47,7 +47,12 @@ test("変更・削除の直前に元の状態を控え、控えが取れなけ�
         return Response.json({ journal_rules: page === 1 ? rules.slice(0, 2) : rules.slice(2), metadata: { total_pages: 2 } });
       }
       case "DELETE /api/v3/journal_rules":
+      case "PUT /api/v3/journal_rules":
         return new Response(null, { status: 204 });
+      case "GET /api/v3/transactions":
+        return Response.json({ transactions: url.searchParams.getAll("ids").map((id) => ({ id, journalizing_status: "none" })) });
+      case "POST /api/v3/transactions/journalize":
+        return Response.json({ journal: { id: "new" } });
       default:
         assert.fail(`Unexpected HTTP request: ${init.method} ${url.href}`);
     }
@@ -86,11 +91,53 @@ test("変更・削除の直前に元の状態を控え、控えが取れなけ�
   assert.deepEqual(backup.before, { journal });
   requests.splice(0);
 
-  // 自動仕訳ルールの削除：全ページから対象だけ控える
-  backup = backupOf(await call("deleteJournalRules", { ids: ["r1", "r3", "rX"] }));
-  assert.deepEqual(backup.before, { journal_rules: [rules[0], rules[2]], missing_ids: ["rX"] });
-  assert.deepEqual(requests.splice(0).map((r) => r.split("?")[0]),
+  // 自動仕訳ルールの削除：全ページから対象だけ控える（per_page=200）
+  backup = backupOf(await call("deleteJournalRules", { ids: ["r1", "r3"] }));
+  assert.deepEqual(backup.before, { journal_rules: [rules[0], rules[2]] });
+  let sent = requests.splice(0);
+  assert.deepEqual(sent.map((r) => r.split("?")[0]),
     ["GET /api/v3/journal_rules", "GET /api/v3/journal_rules", "DELETE /api/v3/journal_rules"]);
+  assert.match(sent[0], /per_page=200/);
+
+  // 自動仕訳ルールの更新
+  backup = backupOf(await call("putJournalRules", { journal_rules: [{ ...rules[1], journal_template: { branches: [] } }] }));
+  assert.equal(backup.operation, "putJournalRules");
+  assert.deepEqual(backup.before, { journal_rules: [rules[1]] });
+  assert.equal(requests.splice(0).at(-1), "PUT /api/v3/journal_rules");
+
+  // 控えにそろわないルールがあれば（読み直しても）書き込まない
+  result = await call("putJournalRules", { journal_rules: [{ id: "rX", journal_template: { branches: [] } }] });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /控えに入らない自動仕訳ルール/);
+  assert.equal(requests.splice(0).filter((r) => !r.startsWith("GET")).length, 0);
+
+  // 明細の仕訳化：明細を控える
+  backup = backupOf(await call("postTransactionJournalize", { transaction_id: "t1", account_id: "a1" }));
+  assert.deepEqual(backup.before, [{ id: "t1", journalizing_status: "none" }]);
+  requests.splice(0);
+
+  // 並列に呼んでも控えが上書きされない
+  const parallel = await Promise.all(Array.from({ length: 20 }, () => call("deleteJournals", { id: journalId })));
+  const files = new Set(parallel.map((r) => r.content[1].text));
+  assert.equal(files.size, 20);
+  requests.splice(0);
+
+  // 控えのフォルダは 0700
+  const monthDir = readdirSync(join(homeDir, ".mf-full-mcp", "backups"))[0];
+  assert.equal(statSync(join(homeDir, ".mf-full-mcp", "backups", monthDir)).mode & 0o777, 0o700);
+
+  // 控えを保存できないときは書き込まない
+  process.env.MF_FULL_BACKUP_DIR = join(homeDir, "readonly");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(process.env.MF_FULL_BACKUP_DIR, { mode: 0o500 });
+  chmodSync(process.env.MF_FULL_BACKUP_DIR, 0o500);
+  if (process.getuid?.() !== 0) {
+    result = await call("deleteJournals", { id: journalId });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /控えを保存できなかったので、書き込みを止めました/);
+    assert.deepEqual(requests.splice(0), ["GET /api/v3/journals/journal-1"]);
+  }
+  delete process.env.MF_FULL_BACKUP_DIR;
 
   // 控えが取れないときは書き込まない
   failGet = true;
