@@ -24,7 +24,7 @@ function encodeQueryValue(v: string): string {
 export async function api(
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
-  opts: { query?: Record<string, unknown>; body?: unknown } = {}
+  opts: { query?: Record<string, unknown>; body?: unknown; label?: string } = {}
 ): Promise<string> {
   const qs: string[] = [];
   for (const [k, v] of Object.entries(opts.query ?? {})) {
@@ -46,7 +46,8 @@ export async function api(
     });
 
   // リクエスト中に use_office が呼ばれても、別事業者のトークンで再送しない。
-  const token = getActiveToken();
+  // label を渡されたら、その事業者に固定する（GET・控え・書き込みで事業者をそろえるため）。
+  const token = opts.label ? getToken(opts.label) : getActiveToken();
   if (!token) {
     throw new Error("認証がありません。authenticate ツールで MF に認証してください。");
   }

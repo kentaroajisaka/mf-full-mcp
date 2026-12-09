@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { snapshotBeforeWrite, textWithBackup, pinOffice, sameId } from "./backup.js";
 
 /**
  * 自動仕訳ルールAPI（2026-10-20 リリース。GET/POST/PUT/DELETE /api/v3/journal_rules）。
@@ -11,7 +12,7 @@ import { z } from "zod";
 type Call = (
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
-  opts: { query?: Record<string, unknown>; body?: unknown; officeCode?: string }
+  opts: { query?: Record<string, unknown>; body?: unknown; officeCode?: string; label?: string }
 ) => Promise<string>;
 
 const SIDE_KEYS = [
@@ -65,6 +66,31 @@ export function toWritableRule(r: Record<string, any>, withId: boolean) {
     }),
   };
   return out;
+}
+
+/**
+ * 指定 ID の自動仕訳ルールを、全ページを読んで集める（変更・削除前の控え用）。
+ * 読む間に並びがずれて読み飛ばすことがあるので、欠けたら1回だけ読み直し、それでも欠けたら例外（書き込みを止める）。
+ */
+async function readRulesByIds(call: Call, ids: string[], officeCode: string | undefined, label: string) {
+  const want = new Set(ids.map(sameId));
+  const found = new Map<string, unknown>();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (let page = 1; page <= 100; page++) {
+      const r = JSON.parse(await call("GET", "/journal_rules", { query: { page, per_page: 200 }, officeCode, label }));
+      for (const rule of r.journal_rules ?? []) {
+        if (want.has(sameId(String(rule.id)))) found.set(sameId(String(rule.id)), rule);
+      }
+      const pages = r.metadata?.total_pages;
+      if (!(r.journal_rules ?? []).length || (pages !== undefined && page >= pages)) break;
+    }
+    if (found.size === want.size) break;
+  }
+  const missing = ids.filter((id) => !found.has(sameId(id)));
+  if (missing.length) {
+    throw new Error(`控えに入らない自動仕訳ルールがあります（${missing.join(", ")}）`);
+  }
+  return { journal_rules: ids.map((id) => found.get(sameId(id))) };
 }
 
 export function registerJournalRuleTools(
@@ -139,7 +165,10 @@ export function registerJournalRuleTools(
           if (!r.id) throw new Error("更新するルールに id がありません");
           return toWritableRule(r, true);
         });
-        return text(await call("PUT", "/journal_rules", { body: { journal_rules: rules }, officeCode: office(args) }));
+        const ids = rules.map((r) => String(r.id));
+        const label = pinOffice();
+        const file = await snapshotBeforeWrite("putJournalRules", { ids }, () => readRulesByIds(call, ids, office(args), label), label);
+        return textWithBackup(await call("PUT", "/journal_rules", { body: { journal_rules: rules }, officeCode: office(args), label }), file);
       } catch (e) {
         return errText(e);
       }
@@ -148,11 +177,14 @@ export function registerJournalRuleTools(
 
   server.tool(
     "mfc_ca_deleteJournalRules",
-    "自動仕訳ルールを削除します（MFの設定の書き込み。要ユーザー承認）。1件でも失敗すると全件削除されません。消す前に GET の結果を控えておく。",
+    "自動仕訳ルールを削除します（MFの設定の書き込み。要ユーザー承認）。1件でも失敗すると全件削除されません。消す直前に対象のルールを自動で控える。",
     { ...officeParam, ids: z.array(z.string()).min(1).describe("ルールID（GET が返した値のまま）") },
     async (args) => {
       try {
-        return text(await call("DELETE", "/journal_rules", { body: { ids: args.ids }, officeCode: office(args) }));
+        const ids = (args.ids as string[]).map(String);
+        const label = pinOffice();
+        const file = await snapshotBeforeWrite("deleteJournalRules", { ids }, () => readRulesByIds(call, ids, office(args), label), label);
+        return textWithBackup(await call("DELETE", "/journal_rules", { body: { ids: args.ids }, officeCode: office(args), label }), file);
       } catch (e) {
         return errText(e);
       }
