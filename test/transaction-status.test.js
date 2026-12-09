@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import { join } from "node:path";
@@ -99,7 +99,15 @@ test("連携明細ツールのMCPとOAuth HTTP契約", async (t) => {
   assert.equal(requests.length, count);
 
   for (const to of ["excluded", "none"]) {
-    assert.deepEqual(payload(await call("putTransactionStatuses", { to, transaction_ids: ids })), { transaction_ids: ids });
+    const before = [...journalizingStatuses].map(([id, journalizing_status]) => ({ id, journalizing_status }));
+    const updated = await call("putTransactionStatuses", { to, transaction_ids: ids });
+    assert.deepEqual(payload(updated), { transaction_ids: ids });
+    const backupFile = updated.content[1].text.replace(/^変更前の控え: /, "");
+    const backup = JSON.parse(readFileSync(backupFile, "utf8"));
+    assert.equal(backup.operation, "putTransactionStatuses");
+    assert.deepEqual(backup.before, [{ transactions: before }]);
+    assert.equal(statSync(backupFile).mode & 0o777, 0o600);
+    assert.ok(backupFile.startsWith(join(homeDir, ".mf-full-mcp", "backups")));
     const request = requests.at(-1);
     assert.equal(request.url.search, `?to=${to}`);
     assert.equal(request.headers.Authorization, "Bearer first");
@@ -119,7 +127,8 @@ test("連携明細ツールのMCPとOAuth HTTP契約", async (t) => {
     assert.match(result.content[0].text, new RegExp(`HTTP ${status}`));
     assert.deepEqual(payload(await call("getTransactions", { ids })).transactions,
       ids.map((id) => ({ id, journalizing_status: "none" })));
-    assert.deepEqual(requests.slice(count).map(({ method }) => method), ["PUT", "GET"]);
+    // 変更の直前に控えのための GET が入る
+    assert.deepEqual(requests.slice(count).map(({ method }) => method), ["GET", "PUT", "GET"]);
   }
 
   updateError = 401;
@@ -127,7 +136,7 @@ test("連携明細ツールのMCPとOAuth HTTP契約", async (t) => {
   const unauthorized = await call("putTransactionStatuses", { to: "excluded", transaction_ids: ids });
   assert.equal(unauthorized.isError, true);
   assert.deepEqual(requests.slice(count).map(({ method, headers }) => [method, headers.Authorization]), [
-    ["PUT", "Bearer first"], ["POST", undefined], ["PUT", "Bearer renewed-first"],
+    ["GET", "Bearer first"], ["PUT", "Bearer first"], ["POST", undefined], ["PUT", "Bearer renewed-first"],
   ]);
   payload(await call("getTransactions", { ids }));
   assert.equal(requests.at(-1).headers.Authorization, "Bearer second");

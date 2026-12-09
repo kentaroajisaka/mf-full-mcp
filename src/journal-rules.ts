@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { snapshotBeforeWrite, textWithBackup } from "./backup.js";
 
 /**
  * 自動仕訳ルールAPI（2026-10-20 リリース。GET/POST/PUT/DELETE /api/v3/journal_rules）。
@@ -65,6 +66,20 @@ export function toWritableRule(r: Record<string, any>, withId: boolean) {
     }),
   };
   return out;
+}
+
+/** 指定 ID の自動仕訳ルールを、全ページを読んで集める（変更・削除前の控え用）。 */
+async function readRulesByIds(call: Call, ids: string[], officeCode: string | undefined) {
+  const want = new Set(ids);
+  const found: unknown[] = [];
+  for (let page = 1; ; page++) {
+    const r = JSON.parse(await call("GET", "/journal_rules", { query: { page, per_page: 200 }, officeCode }));
+    for (const rule of r.journal_rules ?? []) if (want.has(rule.id)) found.push(rule);
+    const pages = r.metadata?.total_pages ?? 1;
+    if (page >= pages || !(r.journal_rules ?? []).length) break;
+  }
+  const missing = ids.filter((id) => !found.some((rule: any) => rule.id === id));
+  return { journal_rules: found, missing_ids: missing };
 }
 
 export function registerJournalRuleTools(
@@ -139,7 +154,9 @@ export function registerJournalRuleTools(
           if (!r.id) throw new Error("更新するルールに id がありません");
           return toWritableRule(r, true);
         });
-        return text(await call("PUT", "/journal_rules", { body: { journal_rules: rules }, officeCode: office(args) }));
+        const ids = rules.map((r) => String(r.id));
+        const file = await snapshotBeforeWrite("putJournalRules", { ids }, () => readRulesByIds(call, ids, office(args)));
+        return textWithBackup(await call("PUT", "/journal_rules", { body: { journal_rules: rules }, officeCode: office(args) }), file);
       } catch (e) {
         return errText(e);
       }
@@ -148,11 +165,13 @@ export function registerJournalRuleTools(
 
   server.tool(
     "mfc_ca_deleteJournalRules",
-    "自動仕訳ルールを削除します（MFの設定の書き込み。要ユーザー承認）。1件でも失敗すると全件削除されません。消す前に GET の結果を控えておく。",
+    "自動仕訳ルールを削除します（MFの設定の書き込み。要ユーザー承認）。1件でも失敗すると全件削除されません。消す直前に対象のルールを自動で控える。",
     { ...officeParam, ids: z.array(z.string()).min(1).describe("ルールID（GET が返した値のまま）") },
     async (args) => {
       try {
-        return text(await call("DELETE", "/journal_rules", { body: { ids: args.ids }, officeCode: office(args) }));
+        const ids = (args.ids as string[]).map(String);
+        const file = await snapshotBeforeWrite("deleteJournalRules", { ids }, () => readRulesByIds(call, ids, office(args)));
+        return textWithBackup(await call("DELETE", "/journal_rules", { body: { ids: args.ids }, officeCode: office(args) }), file);
       } catch (e) {
         return errText(e);
       }
